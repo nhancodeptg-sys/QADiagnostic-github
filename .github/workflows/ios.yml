@@ -1,0 +1,65 @@
+name: iOS
+on: [push, workflow_dispatch]
+jobs:
+  build:            # Không cần secrets
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen && xcodegen
+      - run: xcodebuild -project QADiagnostic.xcodeproj -scheme QADiagnostic -destination 'generic/platform=iOS Simulator' build CODE_SIGNING_ALLOWED=NO
+
+  unsigned:         # IPA chưa ký, không cần secrets
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen && xcodegen
+      - name: Build unsigned IPA
+        run: |
+          xcodebuild -project QADiagnostic.xcodeproj -scheme QADiagnostic -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build/dd \
+            build CODE_SIGNING_ALLOWED=NO
+          mkdir -p build/Payload
+          cp -R build/dd/Build/Products/Release-iphoneos/QADiagnostic.app build/Payload/
+          (cd build && zip -qry QADiagnostic-unsigned.ipa Payload)
+      - uses: actions/upload-artifact@v4
+        with: { name: QADiagnostic-unsigned-ipa, path: build/QADiagnostic-unsigned.ipa }
+
+  adhoc:            # CẦN secrets, chỉ chạy thủ công
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: xcode-27
+    env:
+      CERT: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+      P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+      PROFILE: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
+      PROFILE_NAME: ${{ secrets.PROFILE_NAME }}
+      TEAM_ID: ${{ secrets.TEAM_ID }}
+      KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen && xcodegen
+      - name: Install signing assets
+        run: |
+          KC="$RUNNER_TEMP/build.keychain-db"
+          echo "$CERT" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASSWORD" -f pkcs12 -k "$KC" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KC"
+          security list-keychains -d user -s "$KC" login.keychain-db
+          DIR="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          mkdir -p "$DIR"
+          echo "$PROFILE" | base64 --decode > "$DIR/qa.mobileprovision"
+      - name: Archive and export
+        run: |
+          xcodebuild -project QADiagnostic.xcodeproj -scheme QADiagnostic -destination 'generic/platform=iOS' \
+            -archivePath build/QA.xcarchive archive CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="Apple Distribution" \
+            DEVELOPMENT_TEAM="$TEAM_ID" PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME"
+          sed -i '' "s/YOUR_TEAM_ID/$TEAM_ID/; s/YOUR_PROFILE_NAME/$PROFILE_NAME/" ci/ExportOptions-adhoc.plist
+          xcodebuild -exportArchive -archivePath build/QA.xcarchive -exportPath build/ipa -exportOptionsPlist ci/ExportOptions-adhoc.plist
+      - uses: actions/upload-artifact@v4
+        with: { name: QADiagnostic-ipa, path: build/ipa/*.ipa }
+      - if: always()
+        run: security delete-keychain "$RUNNER_TEMP/build.keychain-db" || true
+        
